@@ -95,9 +95,9 @@ pub fn win_path(p: &Path) -> String {
 }
 
 fn ocr_one(engine: &OcrEngine, path: &Path) -> windows::core::Result<String> {
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(win_path(path)))?.get()?;
-    let stream = file.OpenAsync(FileAccessMode::Read)?.get()?;
-    let decoder = BitmapDecoder::CreateAsync(&stream)?.get()?;
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(win_path(path)))?.join()?;
+    let stream = file.OpenAsync(FileAccessMode::Read)?.join()?;
+    let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
     let max = OcrEngine::MaxImageDimension()?;
     let (w, h) = (decoder.PixelWidth()?, decoder.PixelHeight()?);
     let bitmap = if w > max || h > max {
@@ -110,11 +110,11 @@ fn ocr_one(engine: &OcrEngine, path: &Path) -> windows::core::Result<String> {
         t.SetInterpolationMode(BitmapInterpolationMode::Fant)?;
         decoder
             .GetSoftwareBitmapTransformedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied, &t, ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage)?
-            .get()?
+            .join()?
     } else {
-        decoder.GetSoftwareBitmapAsync()?.get()?
+        decoder.GetSoftwareBitmapAsync()?.join()?
     };
-    let result = engine.RecognizeAsync(&bitmap)?.get()?;
+    let result = engine.RecognizeAsync(&bitmap)?.join()?;
     let mut parts = Vec::new();
     for line in result.Lines()? {
         parts.push(line.Text()?.to_string());

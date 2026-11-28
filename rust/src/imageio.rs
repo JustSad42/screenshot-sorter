@@ -18,9 +18,9 @@ fn ext(p: &Path) -> String {
 
 fn windows_decode(p: &Path) -> windows::core::Result<DynamicImage> {
     crate::ocr::init_thread();
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(crate::ocr::win_path(p)))?.get()?;
-    let stream = file.OpenAsync(FileAccessMode::Read)?.get()?;
-    let decoder = BitmapDecoder::CreateAsync(&stream)?.get()?;
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(crate::ocr::win_path(p)))?.join()?;
+    let stream = file.OpenAsync(FileAccessMode::Read)?.join()?;
+    let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
     let (w, h) = (decoder.OrientedPixelWidth()?, decoder.OrientedPixelHeight()?);
     let provider = decoder
         .GetPixelDataTransformedAsync(
@@ -30,7 +30,7 @@ fn windows_decode(p: &Path) -> windows::core::Result<DynamicImage> {
             ExifOrientationMode::RespectExifOrientation,
             ColorManagementMode::ColorManageToSRgb,
         )?
-        .get()?;
+        .join()?;
     let data = provider.DetachPixelData()?.to_vec();
     let _ = stream.Close();
     RgbaImage::from_raw(w, h, data)

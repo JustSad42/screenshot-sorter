@@ -45,7 +45,15 @@ fn hkcu() -> RegKey {
     RegKey::predef(HKEY_CURRENT_USER)
 }
 
+/// A test copy (the tests, or SS_TEST set) never changes Windows' settings.
+fn testing() -> bool {
+    cfg!(test) || std::env::var_os("SS_TEST").is_some()
+}
+
 pub fn set_start_at_login(on: bool) {
+    if testing() {
+        return;
+    }
     if let Ok((k, _)) = hkcu().create_subkey(RUN_KEY) {
         if on {
             let _ = k.set_value(RUN_NAME, &launch_command(&["--tray"]));
@@ -56,6 +64,9 @@ pub fn set_start_at_login(on: bool) {
 }
 
 pub fn set_explorer_menu(on: bool) {
+    if testing() {
+        return;
+    }
     for key in MENU_KEYS {
         if on {
             if let Ok((k, _)) = hkcu().create_subkey(key) {
@@ -77,6 +88,9 @@ pub fn set_explorer_menu(on: bool) {
 
 /// The old once-a-day scheduled task is replaced by background sorting.
 pub fn remove_daily_task() -> bool {
+    if testing() {
+        return false;
+    }
     Command::new("schtasks")
         .args(["/Delete", "/TN", OLD_TASK, "/F"])
         .creation_flags(NO_WINDOW)

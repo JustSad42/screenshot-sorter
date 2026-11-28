@@ -8,23 +8,36 @@
 #![windows_subsystem = "windows"]
 
 mod activity;
+mod api;
+mod app;
 mod background;
 mod claude;
-mod gui;
+mod gfx;
+#[cfg(test)]
+mod harness;
 mod ideas;
 mod imageio;
+mod input;
 mod integration;
 mod ocr;
+mod pages;
 mod photo;
 mod reports;
 mod rules;
 mod settings;
+mod shell;
 mod sorter;
+mod state;
+mod textbox;
+mod theme;
+mod thumbs;
 mod tools;
 mod trackers;
 mod localai;
+mod ui;
 mod updater;
 mod vision;
+mod win;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -168,11 +181,11 @@ fn main() {
         Some("--tray") => {
             // at login: only start if some folder is sorted in the background
             if settings::load().auto_on() {
-                gui::run_app(false, None, false);
+                app::run_app(false, None, false);
             }
         }
-        Some("--gui-folder") => gui::run_app(true, args.get(1).map(PathBuf::from), true),
+        Some("--gui-folder") => app::run_app(true, args.get(1).map(PathBuf::from), true),
         Some(_) => cli(&args),
-        None => gui::run_app(true, None, false),
+        None => app::run_app(true, None, false),
     }
 }

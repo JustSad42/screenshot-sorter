@@ -4,8 +4,7 @@ A Windows app that sorts a screenshots folder into category folders by the text 
 screenshot. Text is read offline with Windows' built-in OCR (English and Arabic). Screenshots
 without text are matched by how they look, and Claude can optionally handle any leftovers.
 
-Written in Rust with [Tauri](https://tauri.app). It starts in about a tenth of a second and uses
-10-15 MB in the background.
+A native Windows program written in Rust and drawn with Direct2D (no web view).
 
 ![Sort preview: each new screenshot with the category it would go to and the words that decided it](docs/screenshots/sort-preview.png)
 
@@ -22,7 +21,7 @@ you can check by hand or turn the daily check off.
 There is also a `-portable.exe` in each release. Put it in any folder and it keeps its data next
 to itself. The portable copy tells you about updates but doesn't install them.
 
-Needs Windows 10 (1809) or 11 with WebView2, which Windows 11 already has. To open AVIF and
+Needs Windows 10 (1809) or 11; nothing else to install. To open AVIF and
 JPEG XL screenshots, install the free AV1 and JPEG XL extensions from the Microsoft Store.
 
 ## How it works
@@ -110,17 +109,25 @@ The installer needs [Inno Setup 6](https://jrsoftware.org/isinfo.php):
 ```
 
 To ship an update:
-1. Bump `version` in `rust/Cargo.toml` and `rust/tauri.conf.json`.
+1. Bump `version` in `rust/Cargo.toml`.
 2. Run `.\release.ps1 -Publish -Notes "what changed"`.
 
 Installed copies pick up the new release by themselves.
+
+Tests: `cargo test` in `rust`. `cargo test walkthrough -- --ignored` with `SS_SNAP` set to a folder
+walks through every page on made-up screenshots, really sorting them, and saves a picture of each
+screen. Set `SS_TEST=1` to run a copy that never changes Windows' start-up entry or Explorer menu.
 
 ## Code
 
 | File | What it does |
 |---|---|
 | `rust/src/main.rs` | Entry point: window, `--tray`, `--setup`, command line |
-| `rust/src/gui.rs` + `rust/ui/index.html` | App window, its bridge to Rust, thumbnails, tray icon |
+| `rust/src/app.rs` | The process: window, tray icon, single instance, drag-out |
+| `rust/src/api.rs` | The commands the window runs (on worker threads) |
+| `rust/src/state.rs`, `rust/src/pages/` | What the window knows, and each page |
+| `rust/src/shell.rs`, `rust/src/ui.rs`, `rust/src/input.rs` | Sidebar and overlays, the widgets, mouse and keyboard |
+| `rust/src/gfx.rs`, `rust/src/textbox.rs`, `rust/src/thumbs.rs` | Direct2D drawing, text fields, picture loading |
 | `rust/src/sorter.rs` | Planning, moving, renaming, undo logs, search, insights |
 | `rust/src/ocr.rs` | Windows OCR in parallel, and the text cache |
 | `rust/src/rules.rs` | Weighted keyword rules and "teach it" suggestions |

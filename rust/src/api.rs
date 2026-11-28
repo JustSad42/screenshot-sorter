@@ -1,19 +1,14 @@
-//! The app: one process with the window (Tauri + WebView2, page in ui/index.html), the tray
-//! icon and background auto-sort. The page calls `call(method, args)`; images come from the
-//! thumb:// scheme. Launching the app again just brings this window forward.
+//! The commands the window runs, by name: `dispatch(method, args)` returns JSON. Everything
+//! here may be slow (it reads folders and text), so the window calls it on worker threads.
 use crate::ocr::{self, cache_key};
 use crate::{activity, background, claude, integration, reports, rules, settings, sorter, tools, vision};
-use once_cell::sync::{Lazy, OnceCell};
+use once_cell::sync::Lazy;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::http::{Response, StatusCode};
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
-const PALETTE: [&str; 8] = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"];
+pub const PALETTE: [&str; 8] = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"];
 
 static FOLDER: Lazy<Mutex<PathBuf>> = Lazy::new(|| Mutex::new(settings::default_folder()));
 
@@ -27,11 +22,18 @@ struct Job {
 }
 static JOBS: Lazy<Mutex<HashMap<String, Job>>> = Lazy::new(Default::default);
 
-fn folder() -> PathBuf {
+pub fn folder() -> PathBuf {
     FOLDER.lock().unwrap().clone()
 }
 
-fn allowed(p: &Path) -> bool {
+/// The folder the window has open (a second launch can change it).
+pub fn open_on(p: PathBuf) {
+    if p.is_dir() {
+        *FOLDER.lock().unwrap() = p;
+    }
+}
+
+pub fn allowed(p: &Path) -> bool {
     let Ok(c) = p.canonicalize() else { return false };
     let inside = |root: &Path| root.canonicalize().map(|r| c.starts_with(r)).unwrap_or(false);
     c.is_file()
@@ -468,9 +470,7 @@ fn applied(s: &settings::Settings) -> Value {
     if s.auto_on() {
         integration::remove_daily_task();
     }
-    if let Some(app) = APP.get() {
-        let _ = app.run_on_main_thread(refresh_tray);
-    }
+    crate::app::refresh_tray();
     background::wake();
     json!({"settings": public_settings(), "background": background::status_json(), "warnings": []})
 }
@@ -503,7 +503,7 @@ fn remove_folder(path: &str) -> Value {
     applied(&s)
 }
 
-fn dispatch(method: &str, a: &[Value]) -> Result<Value, String> {
+pub fn dispatch(method: &str, a: &[Value]) -> Result<Value, String> {
     Ok(match method {
         "init" => json!({"version": crate::updater::VERSION, "folder": folder().to_string_lossy(), "settings": public_settings(), "rules": rules_json(), "background": background::status_json()}),
         "pick_folder" => match rfd::FileDialog::new().set_directory(folder()).pick_folder() {
@@ -665,33 +665,6 @@ fn dispatch(method: &str, a: &[Value]) -> Result<Value, String> {
             Some(p) => json!(p.to_string_lossy()),
             None => Value::Null,
         },
-        "drag_out" => {
-            // drag pictures out of the app into Discord, a browser, Explorer...
-            let paths: Vec<PathBuf> = paths_arg(a.first()).into_iter().filter(|p| allowed(p)).take(50).collect();
-            if paths.is_empty() {
-                return Ok(Value::Null);
-            }
-            let preview = tools::thumb_bytes(&paths[0], 160);
-            let app = APP.get().ok_or("not ready")?.clone();
-            let a2 = app.clone();
-            app.run_on_main_thread(move || {
-                // Only while the left button is still held: a drag started after it was released
-                // would wait for the next click and then drop the files wherever the mouse is.
-                let held = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x01) } as u16 & 0x8000 != 0;
-                if !held {
-                    return;
-                }
-                if let Some(w) = a2.get_webview_window("main") {
-                    let image = match preview {
-                        Some(b) => drag::Image::Raw(b),
-                        None => drag::Image::File(paths[0].clone()),
-                    };
-                    let _ = drag::start_drag(&w, drag::DragItem::Files(paths), image, |_, _| {}, drag::Options::default());
-                }
-            })
-            .map_err(|e| e.to_string())?;
-            Value::Null
-        }
         "undo_one" => {
             sorter::undo_one(Path::new(&s_arg(a, 0)), Path::new(&s_arg(a, 1)))?;
             Value::Null
@@ -700,9 +673,6 @@ fn dispatch(method: &str, a: &[Value]) -> Result<Value, String> {
             let z = a.first().and_then(Value::as_f64).unwrap_or(1.0).clamp(0.6, 1.6);
             let z = (z * 100.0).round() / 100.0;
             settings::update(&[("ui_zoom".to_string(), json!(z))].into_iter().collect());
-            if let Some(w) = APP.get().and_then(|app| app.get_webview_window("main")) {
-                let _ = w.set_zoom(z);
-            }
             json!(z)
         }
         "library_snapshot" => {
@@ -712,319 +682,4 @@ fn dispatch(method: &str, a: &[Value]) -> Result<Value, String> {
         }
         other => return Err(format!("unknown method {other}")),
     })
-}
-
-#[tauri::command]
-async fn call(method: String, args: Vec<Value>) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || dispatch(&method, &args)).await.map_err(|e| e.to_string())?
-}
-
-// ---------- thumb:// image scheme ----------
-
-/// A few worker threads answer image requests, newest request first (what's on screen
-/// right now), instead of one thread per request. Online-only OneDrive files have their
-/// own lane so they never hold up local ones.
-mod thumbq {
-    use once_cell::sync::Lazy;
-    use std::sync::{Condvar, Mutex};
-    use tauri::UriSchemeResponder;
-
-    pub struct Q {
-        items: Mutex<Vec<(String, UriSchemeResponder)>>,
-        cv: Condvar,
-    }
-    fn new_q(workers: usize, com: bool) -> &'static Q {
-        let q: &'static Q = Box::leak(Box::new(Q { items: Mutex::new(Vec::new()), cv: Condvar::new() }));
-        for _ in 0..workers {
-            std::thread::spawn(move || {
-                if com {
-                    unsafe {
-                        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-                    }
-                }
-                loop {
-                    let (uri, r) = {
-                        let mut g = q.items.lock().unwrap();
-                        while g.is_empty() {
-                            g = q.cv.wait(g).unwrap();
-                        }
-                        g.pop().unwrap()
-                    };
-                    let resp = std::panic::catch_unwind(|| super::image_response(&uri))
-                        .unwrap_or_else(|_| tauri::http::Response::builder().status(500).body(Vec::new()).unwrap());
-                    r.respond(resp);
-                }
-            });
-        }
-        q
-    }
-    static LOCAL: Lazy<&'static Q> = Lazy::new(|| new_q(4, false));
-    static CLOUD: Lazy<&'static Q> = Lazy::new(|| new_q(2, true));
-
-    pub fn submit(uri: String, r: UriSchemeResponder) {
-        let cloud = super::query_path(&uri).map(|p| crate::ocr::online_only(&p)).unwrap_or(false);
-        let q: &Q = if cloud { &CLOUD } else { &LOCAL };
-        q.items.lock().unwrap().push((uri, r));
-        q.cv.notify_one();
-    }
-}
-
-fn query_path(uri: &str) -> Option<PathBuf> {
-    let (_, q) = uri.split_once('?')?;
-    q.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "p").map(|(_, v)| PathBuf::from(urlencoding::decode(v).map(|c| c.into_owned()).unwrap_or_default()))
-}
-
-fn image_response(uri: &str) -> Response<Vec<u8>> {
-    let q: HashMap<String, String> = uri
-        .split_once('?')
-        .map(|(_, q)| q.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), urlencoding::decode(v).map(|c| c.into_owned()).unwrap_or_default())).collect())
-        .unwrap_or_default();
-    let p = PathBuf::from(q.get("p").cloned().unwrap_or_default());
-    let size: u32 = q.get("s").and_then(|s| s.parse().ok()).unwrap_or(0);
-    let nf = || Response::builder().status(StatusCode::NOT_FOUND).body(Vec::new()).unwrap();
-    if !allowed(&p) {
-        return nf();
-    }
-    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let (body, ctype) = if size == 0 && matches!(ext.as_str(), "jxl" | "heic" | "heif") {
-        // the window can't show these itself: hand it a full-size PNG made by Windows' decoder
-        let png = crate::imageio::open(&p).and_then(|img| {
-            let mut buf = std::io::Cursor::new(Vec::new());
-            img.write_to(&mut buf, image::ImageFormat::Png).ok().map(|_| buf.into_inner())
-        });
-        (png, "image/png".to_string())
-    } else if size == 0 {
-        (std::fs::read(&p).ok(), format!("image/{}", if ext == "jpg" { "jpeg" } else { ext.as_str() }))
-    } else if ocr::online_only(&p) {
-        (tools::cloud_thumb_bytes(&p, size), "image/jpeg".to_string())
-    } else {
-        (tools::thumb_bytes(&p, size), "image/jpeg".to_string())
-    };
-    match body {
-        Some(b) => Response::builder().header("Content-Type", ctype).header("Cache-Control", "max-age=3600").body(b).unwrap(),
-        None => nf(),
-    }
-}
-
-// ---------- the app: one process with the window, tray icon and auto-sort ----------
-
-static APP: OnceCell<AppHandle> = OnceCell::new();
-
-fn notify(title: &str, body: &str) {
-    let _ = notify_rust::Notification::new().summary(title).body(body).appname("Screenshot Sorter").show();
-}
-
-fn geometry_file() -> PathBuf {
-    settings::app_file("window_state.json")
-}
-
-/// Remember where the window was, to open it there next time.
-fn save_geometry(w: &WebviewWindow) {
-    let max = w.is_maximized().unwrap_or(false);
-    let mut g: Value = std::fs::read_to_string(geometry_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
-    g["max"] = json!(max);
-    if !max && !w.is_minimized().unwrap_or(false) {
-        if let (Ok(p), Ok(sz)) = (w.outer_position(), w.inner_size()) {
-            g["x"] = json!(p.x);
-            g["y"] = json!(p.y);
-            g["w"] = json!(sz.width);
-            g["h"] = json!(sz.height);
-        }
-    }
-    let _ = settings::write_atomic(&geometry_file(), g.to_string().as_bytes());
-}
-
-/// Show the window (create it if needed). `preview`: start a preview of the open folder.
-pub fn open_window(app: &AppHandle, preview: bool) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-        let f = serde_json::to_string(&folder().to_string_lossy()).unwrap_or_default();
-        let _ = w.eval(format!("window.__switchFolder && window.__switchFolder({f}, {preview})"));
-        return;
-    }
-    let mut b = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Screenshot Sorter")
-        .min_inner_size(760.0, 520.0)
-        .visible(false)
-        .background_color(tauri::webview::Color(15, 17, 21, 255));
-    if preview {
-        b = b.initialization_script("window.__AUTO = 'preview';");
-    }
-    // a size that fits this screen: up to 1320x860, at most ~90% of it
-    let (mut lw, mut lh) = (1320.0_f64, 860.0_f64);
-    if let Ok(Some(m)) = app.primary_monitor() {
-        let sz = m.size().to_logical::<f64>(m.scale_factor());
-        lw = lw.min(sz.width * 0.9);
-        lh = lh.min(sz.height * 0.88);
-    }
-    b = b.inner_size(lw, lh).center();
-    let Ok(w) = b.build() else { return };
-    // put it back where it was last time, if that spot is still on a screen
-    let g: Value = std::fs::read_to_string(geometry_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
-    if let (Some(x), Some(y), Some(gw), Some(gh)) = (g["x"].as_i64(), g["y"].as_i64(), g["w"].as_u64(), g["h"].as_u64()) {
-        let on_screen = w.available_monitors().unwrap_or_default().iter().any(|m| {
-            let (p, s) = (m.position(), m.size());
-            let (cx, cy) = (x as i32 + 120, y as i32 + 40);
-            cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
-        });
-        if on_screen && gw >= 400 && gh >= 300 {
-            let _ = w.set_size(tauri::PhysicalSize::new(gw as u32, gh as u32));
-            let _ = w.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
-        }
-    }
-    if g["max"].as_bool() == Some(true) {
-        let _ = w.maximize();
-    }
-    let _ = w.set_zoom(settings::load().ui_zoom);
-    let w2 = w.clone();
-    w.on_window_event(move |ev| {
-        if let WindowEvent::CloseRequested { .. } = ev {
-            save_geometry(&w2);
-        }
-    });
-    let _ = w.show();
-    let _ = w.set_focus();
-}
-
-fn refresh_tray() {
-    if let Some(app) = APP.get() {
-        if let Some(t) = app.tray_by_id("tray") {
-            let _ = t.set_tooltip(Some(background::summary()));
-            let _ = t.set_visible(settings::load().show_tray_icon);
-        }
-    }
-}
-
-/// Another launch of the app (Start menu, Explorer menu, login) ends up here.
-fn second_launch(app: &AppHandle, argv: Vec<String>) {
-    let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
-    match args.first() {
-        Some(&"--tray") => {}
-        Some(&"--gui-folder") => {
-            if let Some(f) = args.get(1).map(PathBuf::from).filter(|f| f.is_dir()) {
-                *FOLDER.lock().unwrap() = f;
-            }
-            open_window(app, true);
-        }
-        _ => open_window(app, false),
-    }
-}
-
-fn build_tray(app: &tauri::App) -> tauri::Result<()> {
-    let open_i = MenuItem::with_id(app, "open", "Open Screenshot Sorter", true, None::<&str>)?;
-    let sort_i = MenuItem::with_id(app, "sort", "Sort now", true, None::<&str>)?;
-    let pause_i = CheckMenuItem::with_id(app, "pause", "Pause auto-sort", true, background::is_paused(), None::<&str>)?;
-    let undo_i = MenuItem::with_id(app, "undo", "Undo last sort", true, None::<&str>)?;
-    let upd_i = MenuItem::with_id(app, "update", "Check for updates", true, None::<&str>)?;
-    let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open_i, &sort_i, &pause_i, &undo_i, &upd_i, &sep, &quit_i])?;
-    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
-    let _ = PAUSE_ITEM.set(pause_i.clone());
-    TrayIconBuilder::with_id("tray")
-        .icon(icon)
-        .tooltip(background::summary())
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(move |app, ev| match ev.id().as_ref() {
-            "open" => open_window(app, false),
-            "sort" => {
-                std::thread::spawn(|| {
-                    if let Some(w) = background::WORKER.get() {
-                        if w.sort_all_now() == 0 {
-                            notify("Screenshot Sorter", "Nothing new to sort.");
-                        }
-                    }
-                });
-            }
-            "pause" => background::set_paused(!background::is_paused()),
-            "undo" => {
-                let (n, had) = sorter::undo_last();
-                notify("Screenshot Sorter", &if had { format!("Moved {n} file(s) back.") } else { "Nothing to undo.".into() });
-            }
-            "update" => {
-                let app = app.clone();
-                std::thread::spawn(move || {
-                    let v = crate::updater::check(true);
-                    if let Some(e) = v["error"].as_str() {
-                        notify("Couldn't check for updates", e);
-                    } else if v["available"] == true {
-                        notify("Update available", &format!("Version {} is out.", v["latest"].as_str().unwrap_or("")));
-                        let a2 = app.clone();
-                        let _ = app.run_on_main_thread(move || open_window(&a2, false));
-                    } else {
-                        notify("Screenshot Sorter", &format!("You have the newest version ({}).", crate::updater::VERSION));
-                    }
-                });
-            }
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, ev| {
-            if let TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } = ev {
-                open_window(tray.app_handle(), false);
-            }
-        })
-        .build(app)?;
-    if let Some(t) = app.tray_by_id("tray") {
-        let _ = t.set_visible(settings::load().show_tray_icon);
-    }
-    Ok(())
-}
-
-static PAUSE_ITEM: OnceCell<CheckMenuItem<tauri::Wry>> = OnceCell::new();
-
-/// The app. `show_window` false = start in the background (at login).
-pub fn run_app(show_window: bool, start_folder: Option<PathBuf>, preview: bool) {
-    if let Some(f) = start_folder.filter(|f| f.is_dir()) {
-        *FOLDER.lock().unwrap() = f;
-    }
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| second_launch(app, argv)))
-        .invoke_handler(tauri::generate_handler![call])
-        .register_asynchronous_uri_scheme_protocol("thumb", |_ctx, req, responder| {
-            thumbq::submit(req.uri().to_string(), responder);
-        })
-        .setup(move |app| {
-            let _ = APP.set(app.handle().clone());
-            let h = app.handle().clone();
-            background::claim_app(move || h.exit(0));
-            let _ = background::ON_CHANGE.set(Box::new(|| {
-                if let Some(app) = APP.get() {
-                    let _ = app.run_on_main_thread(|| {
-                        refresh_tray();
-                        if let Some(i) = PAUSE_ITEM.get() {
-                            let _ = i.set_checked(background::is_paused());
-                        }
-                    });
-                }
-            }));
-            build_tray(app)?;
-            background::start(Some(Box::new(notify)));
-            if show_window {
-                open_window(app.handle(), preview);
-            }
-            Ok(())
-        })
-        .build(tauri::generate_context!())
-        .expect("could not start Screenshot Sorter");
-    app.run(|app, ev| match ev {
-        // closing the window keeps auto-sort running in the background; with nothing to do, quit
-        RunEvent::ExitRequested { api, code: None, .. } => {
-            if settings::load().auto_on() {
-                api.prevent_exit();
-            }
-        }
-        RunEvent::Exit => {
-            if let Some(w) = app.get_webview_window("main") {
-                save_geometry(&w);
-            }
-            if let Some(w) = background::WORKER.get() {
-                w.shutdown();
-            }
-        }
-        _ => {}
-    });
 }
