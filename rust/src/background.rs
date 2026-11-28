@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::core::w;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, SYNCHRONIZATION_SYNCHRONIZE,
@@ -85,10 +85,17 @@ fn last_sweep(st: &Value, f: &Path) -> f64 {
 
 // ---------- the app's single-instance handles ----------
 
+/// The names of the lock and the quit signal. Test copies (SS_TEST) have their own, so they
+/// never stop the installed app.
+fn name(part: &str) -> Vec<u16> {
+    let test = if std::env::var_os("SS_TEST").is_some() { "Test" } else { "" };
+    crate::win::wide(&format!("ScreenshotSorterBackground{part}{test}"))
+}
+
 /// Is the app (with background sorting) running?
 pub fn is_running() -> bool {
     unsafe {
-        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("ScreenshotSorterBackground")) {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name("").as_ptr())) {
             Ok(h) => {
                 let _ = CloseHandle(h);
                 true
@@ -101,7 +108,7 @@ pub fn is_running() -> bool {
 /// Ask the running app to quit (used by the installer through --stop).
 pub fn request_stop() -> bool {
     unsafe {
-        match OpenEventW(EVENT_MODIFY_STATE, false, w!("ScreenshotSorterBackgroundStop")) {
+        match OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name("Stop").as_ptr())) {
             Ok(h) => {
                 let _ = SetEvent(h);
                 let _ = CloseHandle(h);
@@ -121,7 +128,7 @@ static APP_MUTEX: OnceCell<Handle> = OnceCell::new();
 /// asked to quit first, so there is only ever one.
 pub fn claim_app(on_quit_request: impl FnOnce() + Send + 'static) {
     for attempt in 0..2 {
-        let h = unsafe { CreateMutexW(None, false, w!("ScreenshotSorterBackground")) };
+        let h = unsafe { CreateMutexW(None, false, PCWSTR(name("").as_ptr())) };
         let taken = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         if let Ok(h) = h {
             if !taken || attempt == 1 {
@@ -141,7 +148,7 @@ pub fn claim_app(on_quit_request: impl FnOnce() + Send + 'static) {
         }
     }
     std::thread::spawn(move || unsafe {
-        if let Ok(ev) = CreateEventW(None, true, false, w!("ScreenshotSorterBackgroundStop")) {
+        if let Ok(ev) = CreateEventW(None, true, false, PCWSTR(name("Stop").as_ptr())) {
             WaitForSingleObject(ev, INFINITE);
             on_quit_request();
         }
