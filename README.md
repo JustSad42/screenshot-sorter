@@ -6,7 +6,7 @@ without text are matched by how they look, and Claude can optionally handle any 
 
 A native Windows program written in Rust and drawn with Direct2D (no web view).
 
-![Sort preview: each new screenshot with the category it would go to and the words that decided it](docs/screenshots/sort-preview.png)
+![The Library: sorted screenshots grouped by category](docs/screenshots/library.png)
 
 ## Install
 
@@ -28,10 +28,14 @@ JPEG XL screenshots, install the free AV1 and JPEG XL extensions from the Micros
 
 | | |
 |---|---|
-| ![The Sort page before a preview](docs/screenshots/start.png) | ![The sort preview filtered to one category](docs/screenshots/sort-filter.png) |
+| ![The Sort page before a preview](docs/screenshots/start.png) | ![Each new screenshot with the category it would go to](docs/screenshots/sort-preview.png) |
 | **1. Press Preview.** It reads the text in every new screenshot. Nothing moves yet. | **2. Check the plan.** Each card shows its category and the words that decided it. Drag a card onto a chip to change it, then **Sort now**. |
-| ![The Activity page with watched folders and recent moves](docs/screenshots/activity.png) | ![The Library grouped by category](docs/screenshots/library.png) |
-| **3. Or let auto-sort do it.** Watched folders sort instantly or on a timer; Activity lists every move with Undo. | **4. Browse and search the Library.** Everything by category or as a timeline, and search finds the text inside any screenshot. |
+| ![The Activity page with recent moves and Undo](docs/screenshots/activity.png) | ![Search results for a word inside screenshots](docs/screenshots/sort-filter.png) |
+| **3. Or let auto-sort do it.** Watched folders sort instantly or on a timer; Activity lists every move with Undo. | **4. Search** the text inside any screenshot, and save a search as an album. |
+| ![Category editor with weighted keywords](docs/screenshots/categories.png) | ![Clean up: photos, duplicates and saving space](docs/screenshots/cleanup.png) |
+| **5. Tune the categories:** each keyword has a weight, and a minimum score decides. | **6. Clean up** camera photos and duplicates, or shrink screenshots to save space. |
+
+The screenshots in these pictures are made up.
 
 ## What it does
 
